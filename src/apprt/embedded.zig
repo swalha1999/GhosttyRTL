@@ -2016,6 +2016,14 @@ pub const CAPI = struct {
         );
     }
 
+    /// The type of a clipboard request passed to the read callback. The request
+    /// must not have been completed yet.
+    export fn ghostty_clipboard_request_type(
+        state: *const apprt.ClipboardRequest,
+    ) c_int {
+        return @intFromEnum(std.meta.activeTag(state.*));
+    }
+
     export fn ghostty_surface_inspector(ptr: *Surface) ?*Inspector {
         return ptr.initInspector() catch |err| {
             log.err("error initializing inspector err={}", .{err});

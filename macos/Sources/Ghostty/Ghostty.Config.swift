@@ -72,6 +72,13 @@ extension Ghostty {
                 ghostty_config_load_file(cfg, path)
             } else {
                 ghostty_config_load_default_files(cfg)
+
+                // Settings only SeaShell knows live in their own file, because
+                // the default files are shared with any other Ghostty installed.
+                let seashell = NSString("~/.config/seashell/config").expandingTildeInPath
+                if FileManager.default.fileExists(atPath: seashell) {
+                    ghostty_config_load_file(cfg, seashell)
+                }
             }
 
             // We only load CLI args when not running in Xcode because in Xcode we
@@ -142,6 +149,16 @@ extension Ghostty {
             guard let config = self.config else { return nil }
             var v = ghostty_config_path_s()
             let key = "bell-audio-path"
+            guard ghostty_config_get(config, &v, key, UInt(key.lengthOfBytes(using: .utf8))) else { return nil }
+            let path = String(cString: v.path)
+            return path.isEmpty ? nil : ConfigPath(path: path, optional: v.optional)
+        }
+
+        /// The executable that handles pasted images and files.
+        var pasteCommand: ConfigPath? {
+            guard let config = self.config else { return nil }
+            var v = ghostty_config_path_s()
+            let key = "paste-command"
             guard ghostty_config_get(config, &v, key, UInt(key.lengthOfBytes(using: .utf8))) else { return nil }
             let path = String(cString: v.path)
             return path.isEmpty ? nil : ConfigPath(path: path, optional: v.optional)

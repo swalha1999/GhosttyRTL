@@ -340,6 +340,18 @@ extension Ghostty {
             // Get our pasteboard
             guard let pasteboard = NSPasteboard.ghostty(location) else { return false }
 
+            // Images and files may be handled by the user's paste command. This must
+            // only happen for a paste, never for a program reading the clipboard.
+            if let state,
+               ghostty_clipboard_request_type(state) == GHOSTTY_CLIPBOARD_REQUEST_PASTE,
+               !surfaceView.skipPasteCommand,
+               let command = self.appState(fromView: surfaceView)?.config.pasteCommand,
+               PasteCommand.handle(command.path, pasteboard: pasteboard, for: surfaceView) {
+                // The command pastes its output later, so this request is done.
+                completeClipboardRequest(surface, data: "", state: state)
+                return true
+            }
+
             // Return false if there is no text-like clipboard content so
             // performable paste bindings can pass through to the terminal.
             guard let str = pasteboard.getOpinionatedStringContents() else { return false }

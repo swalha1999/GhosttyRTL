@@ -2390,6 +2390,30 @@ keybind: Keybinds = .{},
 /// program, not the terminal emulator).
 @"clipboard-paste-bracketed-safe": bool = true,
 
+/// An executable to run when you paste an image or copied files. Text pastes
+/// never run it. This allows an image to be uploaded to the machine the running
+/// program is on, for example.
+///
+/// The files are passed as arguments. An image is saved to a temporary PNG file
+/// first. The environment variable `GHOSTTY_PASTE_PID` is the process ID of the
+/// foreground program in the terminal, if known.
+///
+/// The exit code determines what happens:
+///
+///   * `0` - The command's output is pasted, without trailing newlines.
+///   * `10` - Paste as if this wasn't configured.
+///   * Anything else - Nothing is pasted and the error output is shown.
+///
+/// If the path is not absolute, it is considered relative to the directory of
+/// the configuration file that it is referenced from. The path may be prefixed
+/// with `~/` to reference the user's home directory.
+///
+/// Only a paste action triggers this. Programs reading the clipboard with
+/// OSC 52 cannot.
+///
+/// This is currently only supported on macOS.
+@"paste-command": ?Path = null,
+
 /// Enables or disabled title reporting (CSI 21 t). This escape sequence
 /// allows the running program to query the terminal title. This is a common
 /// security issue and is disabled by default.

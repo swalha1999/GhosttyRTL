@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = @import("../../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const harfbuzz = @import("harfbuzz");
+const uucode = @import("uucode");
 const font = @import("../main.zig");
 const terminal = @import("../../terminal/main.zig");
 const unicode = @import("../../unicode/main.zig");
@@ -130,6 +131,9 @@ pub const Shaper = struct {
     pub fn shape(self: *Shaper, run: font.shape.TextRun) ![]const font.shape.Cell {
         if (run.rtl) self.hb_buf.setDirection(.rtl);
 
+        // The glyph used to bridge the cell freed by a lam-alef ligature.
+        var tatweel: ?u32 = null;
+
         // We only do shaping if the font is not a special-case. For special-case
         // fonts, the codepoint == glyph_index so we don't need to run any shaping.
         if (run.font_index.special() == null) {
@@ -148,6 +152,8 @@ pub const Shaper = struct {
             };
 
             harfbuzz.shape(face.hb_font, self.hb_buf, self.hb_feats[i..]);
+
+            if (run.rtl) tatweel = face.glyphIndex(0x0640);
         }
 
         // If our buffer is empty, we short-circuit the rest of the work
@@ -267,6 +273,13 @@ pub const Shaper = struct {
         }
         //log.warn("----------------", .{});
 
+        if (run.rtl) try self.joinLamAlef(
+            info,
+            pos,
+            @intCast(run.grid.metrics.cell_width),
+            tatweel,
+        );
+
         // RTL shaping yields glyphs in visual order, so cell.x values arrive
         // strictly decreasing. The renderer assumes monotonic-increasing x.
         if (run.rtl) std.mem.sort(
@@ -277,6 +290,116 @@ pub const Shaper = struct {
         );
 
         return self.cell_buf.items;
+    }
+
+    /// Lam followed by alef is a mandatory ligature, but the two letters
+    /// occupy two terminal cells while monospace fonts draw the ligature one
+    /// cell wide: either as a single glyph, or as an alef with no advance
+    /// overlapping the lam. Anchoring every glyph to its own cell tears the
+    /// latter apart and leaves a hole after the former.
+    ///
+    /// Keep the glyphs of the pair together instead. If the lam joins the
+    /// letter before it, the ligature moves to the alef's cell and a tatweel
+    /// fills the lam's cell, which is how Arabic text is stretched anyway.
+    /// Otherwise nothing connects to the pair and we center it.
+    ///
+    /// This must be called before `cell_buf` is sorted, since it relies on
+    /// the cells having the same order as the glyphs.
+    fn joinLamAlef(
+        self: *Shaper,
+        info: []const harfbuzz.GlyphInfo,
+        pos: []const harfbuzz.GlyphPosition,
+        cell_width: i32,
+        tatweel: ?u32,
+    ) !void {
+        const cps = self.codepoints.items;
+        for (cps, 0..) |alef, alef_i| {
+            switch (alef.codepoint) {
+                0x0622, 0x0623, 0x0625, 0x0627 => {},
+                else => continue,
+            }
+
+            const lam_i = self.prevJoiningCodepoint(alef_i) orelse continue;
+            const lam = cps[lam_i];
+            if (lam.codepoint != 0x0644) continue;
+            if (lam.cluster + 1 != alef.cluster) continue;
+
+            // Measure the pair. HarfBuzz emits RTL runs in visual order so
+            // the first glyph we see is the leftmost one.
+            var pen: i32 = 0;
+            var start: ?i32 = null;
+            var width: i32 = 0;
+            for (info, pos) |info_v, pos_v| {
+                const cluster = cps[info_v.cluster].cluster;
+                const advance = (pos_v.x_advance + 0b100_000) >> 6;
+                if (cluster == lam.cluster or cluster == alef.cluster) {
+                    if (start == null) start = pen;
+                    width += advance;
+                }
+                pen += advance;
+            }
+
+            // Two full cells means that the font has no ligature, so the
+            // letters are already where they belong.
+            const pair_start = start orelse continue;
+            const free = 2 * cell_width - width;
+            if (width <= 0 or free <= 1) continue;
+
+            const joined = joined: {
+                const prev = self.prevJoiningCodepoint(lam_i) orelse
+                    break :joined false;
+                break :joined switch (joiningType(cps[prev].codepoint)) {
+                    .dual_joining, .left_joining, .join_causing => true,
+                    else => false,
+                };
+            };
+
+            // A proportional fallback font can be too wide or too narrow for
+            // the tatweel to meet it. Touching the previous letter is what
+            // matters most then.
+            const bridge: ?u32 = if (joined and @abs(free - cell_width) <= 1)
+                tatweel
+            else
+                null;
+            const shift: i32 = if (bridge != null)
+                0
+            else if (joined)
+                free
+            else
+                @divFloor(free, 2);
+
+            pen = 0;
+            for (info, pos, self.cell_buf.items[0..info.len]) |info_v, pos_v, *cell| {
+                const cluster = cps[info_v.cluster].cluster;
+                if (cluster == lam.cluster or cluster == alef.cluster) {
+                    cell.x = @intCast(alef.cluster);
+                    cell.x_offset = @intCast(shift + pen - pair_start +
+                        ((pos_v.x_offset + 0b100_000) >> 6));
+                }
+                pen += (pos_v.x_advance + 0b100_000) >> 6;
+            }
+
+            if (bridge) |glyph_index| try self.cell_buf.append(self.alloc, .{
+                .x = @intCast(lam.cluster),
+                .glyph_index = glyph_index,
+            });
+        }
+    }
+
+    /// The index of the closest codepoint before `index` that takes part in
+    /// Arabic joining, i.e. skipping marks.
+    fn prevJoiningCodepoint(self: *const Shaper, index: usize) ?usize {
+        var i = index;
+        while (i > 0) {
+            i -= 1;
+            const cp = self.codepoints.items[i].codepoint;
+            if (joiningType(cp) != .transparent) return i;
+        }
+        return null;
+    }
+
+    fn joiningType(cp: u32) uucode.types.JoiningType {
+        return uucode.get(.joining_type, @intCast(cp));
     }
 
     fn cellLessThanByX(_: void, a: font.shape.Cell, b: font.shape.Cell) bool {
@@ -784,6 +907,65 @@ test "shape arabic" {
         }
     }
     try testing.expectEqual(@as(usize, 1), count);
+}
+
+test "shape arabic lam-alef" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    const cell_width: i32 = @intCast(testdata.grid.metrics.cell_width);
+    const cases = [_]struct {
+        str: []const u8,
+        /// The expected column of every glyph.
+        x: []const u16,
+        /// The cell holding the ligature, and whether it is centered.
+        ligature: usize,
+        centered: bool,
+    }{
+        // Nothing before the lam: one glyph centered over both cells.
+        .{ .str = "\u{0644}\u{0627}", .x = &.{1}, .ligature = 0, .centered = true },
+
+        // Alef does not join to its left so this is the same.
+        .{ .str = "\u{0627}\u{0644}\u{0627}", .x = &.{ 0, 2 }, .ligature = 1, .centered = true },
+
+        // Seen joins the lam: a tatweel fills the lam's cell.
+        .{ .str = "\u{0633}\u{0644}\u{0627}", .x = &.{ 0, 1, 2 }, .ligature = 2, .centered = false },
+        .{ .str = "\u{0633}\u{0644}\u{0622}", .x = &.{ 0, 1, 2 }, .ligature = 2, .centered = false },
+
+        // Not a pair, so every letter keeps its own cell.
+        .{ .str = "\u{0627}\u{0644}\u{0645}", .x = &.{ 0, 1, 2 }, .ligature = 2, .centered = false },
+    };
+
+    for (cases) |case| {
+        var t = try terminal.Terminal.init(alloc, .{ .cols = 10, .rows = 3 });
+        defer t.deinit(alloc);
+
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(case.str);
+
+        var state: terminal.RenderState = .empty;
+        defer state.deinit(alloc);
+        try state.update(alloc, &t);
+
+        var shaper = &testdata.shaper;
+        var it = shaper.runIterator(.{
+            .grid = testdata.grid,
+            .cells = state.row_data.get(0).cells.slice(),
+        });
+        const run = (try it.next(alloc)).?;
+        const cells = try shaper.shape(run);
+        try testing.expectEqual(case.x.len, cells.len);
+        for (case.x, cells) |x, cell| try testing.expectEqual(x, cell.x);
+
+        const offset: i32 = cells[case.ligature].x_offset;
+        const expected: i32 = if (case.centered) @divFloor(cell_width, 2) else 0;
+        try testing.expect(@abs(offset - expected) <= 1);
+        while (try it.next(alloc)) |_| {}
+    }
 }
 
 test "run iterator: arabic row tags rtl" {

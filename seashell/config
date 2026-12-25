@@ -1,0 +1,2 @@
+# SeaShell-only settings. Everything else comes from your normal Ghostty config.
+paste-command = ~/.config/seashell/paste.sh
